@@ -188,9 +188,10 @@ jobs:
             ${{ steps.cfg.outputs.work_dir }}/runtime/inputs.json
           key: ${{ steps.cfg.outputs.cache_key }}
 
-      - name: Build boot-8gb.img and kernel (header v4, NativeMetal)
+      - name: Prepare root policies and build boot-8gb.img (header v4, NativeMetal)
         working-directory: device
         env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.cfg.outputs.seed8 }}
           UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
           UNIXNU_DATA_GIB: ${{ inputs.data_gib }}
@@ -199,6 +200,7 @@ jobs:
           if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
             export UNIXNU_LAB_PASSWORD="password"
           fi
+          python3 scripts/prepare-macos-install.py
           args=(
             --os macos
             --page-size "${{ inputs.page_size }}"
@@ -237,9 +239,14 @@ jobs:
           REL_WORK="${WORK_DIR#UniXNU/}"
           objects=()
           for window in OS SystemOS App; do
-            objects+=(--object "$window.vroot=$REL_WORK/tree/build/verified-root-$window/hashes.bin")
+            h="$REL_WORK/tree/build/verified-root-$window/hashes.bin"
+            test -f "$h" || { echo "Missing vroot hash table: $h" >&2; exit 1; }
+            objects+=(--object "$window.vroot=$h")
           done
           ./unixnu build userdata -D ../device --os macos-27 "${objects[@]}"
+          # Free IPSW/XNU build caches before zstd+age compression to avoid runner disk exhaustion
+          rm -rf .cache "$REL_WORK/tree/.cache" "$REL_WORK/tree/build/xnu"
+          df -h .
 
       - uses: actions/cache/save@v4
         if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.cfg.outputs.work_dir)) != ''

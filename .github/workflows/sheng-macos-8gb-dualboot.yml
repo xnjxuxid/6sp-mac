@@ -95,21 +95,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: main
+          ref: 358df514adf25918951b6391954964776d215315
           path: device
           submodules: recursive
 
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: main
+          ref: 733ec93c4b6e41e9b08eef71c7062a9f4758418f
           path: UniXNU
           submodules: recursive
 
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
-          ref: main
+          ref: 24d15979cf470f90b312c2c5db42f41a80638e0b
           path: NativeMetal
 
       - uses: actions/checkout@v4

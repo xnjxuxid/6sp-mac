@@ -1,0 +1,275 @@
+name: sheng macOS 8GB dual boot (mainline)
+
+on:
+  workflow_dispatch:
+    inputs:
+      partition_name:
+        description: "macOS 目标 GPT 分区名（切勿设为 userdata）"
+        type: choice
+        options: ["unixnu", "linux"]
+        default: "unixnu"
+      partition_gib:
+        description: "你为 macOS 新划出来的分区总容量（GiB，推荐 122）"
+        type: string
+        default: "122"
+      data_gib:
+        description: "macOS 可写 Data 卷容量（GiB，建议比 partition_gib 小 20~22，如 100）"
+        type: string
+        default: "100"
+      page_size:
+        description: "CPU 页大小（默认 16k 混合页）"
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      init_data:
+        description: "首次安装请勾选 true（无缓存时生成新 Data 种子）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      UNIXNU_IPSW_JOBS: 16
+      ARTIFACT_RECIPIENT: ${{ vars.UNIXNU_ARTIFACT_RECIPIENT }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Check secrets & inputs
+        id: cfg
+        env:
+          SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          PASS: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          PART_NAME: ${{ inputs.partition_name }}
+          PART_GIB: ${{ inputs.partition_gib }}
+          DATA_GIB: ${{ inputs.data_gib }}
+          PAGE_SIZE: ${{ inputs.page_size }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re
+
+          seed = (os.environ.get('SEED') or '00000001').strip().lower()
+          if seed.startswith('0x'):
+              seed = seed[2:]
+          # UniXNU-sheng package.sh accepts 8 hex digits (take lower 8 hex digits if 16-digit cpuid was provided)
+          if re.fullmatch(r'[0-9a-f]{16}', seed):
+              seed8 = seed[-8:]
+          elif re.fullmatch(r'[0-9a-f]{8}', seed):
+              seed8 = seed
+          else:
+              raise SystemExit(f"UNIXNU_UNIQUE_CHIP_ID 必须是 8 位或 16 位十六进制，当前值长度异常")
+
+          part_gib = int(os.environ['PART_GIB'])
+          data_gib = int(os.environ['DATA_GIB'])
+          if part_gib < 40 or data_gib < 20 or data_gib > part_gib - 20:
+              raise SystemExit(f"容量参数不合法: partition_gib={part_gib}, data_gib={data_gib}（需满足 data_gib <= partition_gib - 20）")
+
+          rec = (os.environ.get('ARTIFACT_RECIPIENT') or '').strip()
+          if not rec.startswith('age1'):
+              raise SystemExit("请先在仓库 Variables 中设置 UNIXNU_ARTIFACT_RECIPIENT（age1... 公钥）")
+
+          cap_bytes = part_gib * (1024 ** 3)
+          cfg_dir = 'sheng_macos_4k' if os.environ['PAGE_SIZE'] == '4k' else 'sheng_macos'
+          work_dir = f"UniXNU/out/sheng/macos-27.3-26C5035r/{cfg_dir}"
+          cache_key = f"data-seed-8g-{os.environ['PART_NAME']}-{data_gib}g-{hashlib.sha256(seed8.encode()).hexdigest()[:12]}-{os.environ['PAGE_SIZE']}"
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"seed8={seed8}\n")
+              out.write(f"capacity_bytes={cap_bytes}\n")
+              out.write(f"work_dir={work_dir}\n")
+              out.write(f"cache_key={cache_key}\n")
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: device
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: main
+          path: NativeMetal
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: Apply dual-boot independent partition patch
+        run: |
+          python3 repo/apply-dualboot-patch.py \
+            --core UniXNU \
+            --device device \
+            --ufs device/drivers/ShengUfs \
+            --partition "${{ inputs.partition_name }}" \
+            --capacity-bytes "${{ steps.cfg.outputs.capacity_bytes }}" \
+            --data-gib "${{ inputs.data_gib }}"
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: Install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang age
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        with:
+          path: |
+            ${{ steps.cfg.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.cfg.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.cfg.outputs.cache_key }}
+
+      - name: Build boot-8gb.img and kernel (header v4, NativeMetal)
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.cfg.outputs.seed8 }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_gib }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+          fi
+          args=(
+            --os macos
+            --page-size "${{ inputs.page_size }}"
+            --ram 8gb
+            --gpu-backend native
+            --unixnu ../UniXNU
+            --uefi ../uefi-sheng
+          )
+          if [ "${{ inputs.init_data }}" = "true" ]; then
+            args+=(--init-data)
+          fi
+          scripts/package.sh "${args[@]}"
+
+      - name: Verify independent partition macro & build unixnu-root.img
+        working-directory: UniXNU
+        env:
+          TARGET_PART: ${{ inputs.partition_name }}
+          WORK_DIR: ${{ steps.cfg.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          target = Path(os.environ['WORK_DIR'].replace('UniXNU/', '', 1))
+          cmd_file = target / 'tree/build/sheng-source-storage/NativeUfs.command.json'
+          cmd = json.loads(cmd_file.read_text())
+          expected = f'-DUNIXNU_SHENG_ROOT_PARTITION="{os.environ["TARGET_PART"]}"'
+          if expected not in cmd:
+              raise SystemExit(f"安全拦截：NativeUfs 未包含 {expected}，拒绝打包以防误写 Android userdata！")
+          boot8 = target / 'boot/boot-8gb.img'
+          size = boot8.stat().st_size
+          print(f"boot-8gb.img size = {size} bytes ({size/1024/1024:.2f} MiB)")
+          if size > 201326592:
+              raise SystemExit(f"boot-8gb.img ({size} B) 超过 192 MiB 槽位上限！")
+          PY
+
+          REL_WORK="${WORK_DIR#UniXNU/}"
+          objects=()
+          for window in OS SystemOS App; do
+            objects+=(--object "$window.vroot=$REL_WORK/tree/build/verified-root-$window/hashes.bin")
+          done
+          ./unixnu build userdata -D ../device --os macos-27 "${objects[@]}"
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.cfg.outputs.work_dir)) != ''
+        with:
+          path: |
+            ${{ steps.cfg.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.cfg.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.cfg.outputs.cache_key }}
+
+      - name: Encrypt and split artifacts
+        env:
+          WORK_DIR: ${{ steps.cfg.outputs.work_dir }}
+        run: |
+          set -o pipefail
+          mkdir -p artifacts
+          for f in "$WORK_DIR/boot/boot-8gb.img" \
+                   "$WORK_DIR/package.manifest.json" \
+                   "$WORK_DIR/runtime/data.dbr" \
+                   "$WORK_DIR/userdata/unixnu-root.json"; do
+            age -r "$ARTIFACT_RECIPIENT" -o "artifacts/${f##*/}.age" "$f"
+          done
+          zstd -T0 -3 -c "$WORK_DIR/userdata/unixnu-root.img" \
+            | age -r "$ARTIFACT_RECIPIENT" \
+            | split -b 1024m -a 3 - artifacts/unixnu-root.img.zst.age.part-
+          cd artifacts
+          shasum -a 256 *.age *.age.part-* > SHA256SUMS
+
+      - name: Publish to Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="sheng-macos-8g-${{ inputs.partition_name }}-${{ inputs.partition_gib }}g-${GITHUB_RUN_ID}"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "sheng macOS 27.3 8GB (${{ inputs.partition_name }} ${{ inputs.partition_gib }}GiB, run #${GITHUB_RUN_NUMBER})" \
+            --notes "目标分区: \`${{ inputs.partition_name }}\` (${{ inputs.partition_gib }} GiB), Data 卷: ${{ inputs.data_gib }} GiB, RAM: 8GB (boot-8gb.img). 绝不触碰 Android userdata。" \
+            artifacts/*.age artifacts/*.age.part-* artifacts/SHA256SUMS

@@ -2,8 +2,9 @@
 
 本仓库用于通过免费 GitHub Actions (`macos-26`) 编译 **最新主线 `UniXNU-sheng` 的 8 GB + 独立分区版 macOS 27.3**：
 - 自动给 `ShengUfs` 和 `UniXNU` 打独立分区补丁，只读写独立 GPT 分区（默认 `unixnu`），**绝对不碰安卓 `userdata`**；
-- 使用最新主线 `header_version = 4` + `embed_ramdisk_in_kernel = true` + `--ram 8gb`（生成 `boot-8gb.img`，≤ 192 MiB）+ `NativeMetal` + 16K/4K 混合页；
-- 自动同时构建 `boot-8gb.img`、`unixnu-root.img` 和 `data.dbr`，加密后自动存进 **Release 草稿**。
+- 支持一键开关 **`enable_focus_pen`**（默认开启）：在最新主线（`dpu-vblank=1` / `aks-keybag=1` / ALS 自动亮度 / 充电温控 / 默认关闭 Spotlight / `NativeMetal` 并行编译）上定向恢复 **1 代小米焦点触控笔（M80p）** 驱动与 `Xiaomi Pen.app`；
+- 支持 **`boot_only`** 快速升级模式（默认开启）：已刷过 `unixnu-root.img` 的机器只重新生成并上传 `boot-8gb.img`（~70 MiB），刷入 `boot_b` 即可升级内核/驱动，保留 100 GiB `Data` 卷；
+- 使用最新主线 `header_version = 4` + `embed_ramdisk_in_kernel = true` + `--ram 8gb`（生成 `boot-8gb.img`，≤ 192 MiB）+ `NativeMetal` + 16K/4K 混合页。
 
 ## 使用步骤（3 分钟配完）
 

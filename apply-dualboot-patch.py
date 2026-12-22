@@ -19,7 +19,8 @@ def replace_exact(path: Path, old: str, new: str, label: str) -> None:
     count = text.count(old)
     if count != 1:
         raise SystemExit(f"[ERROR] Anchor matched {count} times (expected 1) for {label} in {path}")
-    path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text.replace(old, new, 1))
     print(f"[ok]   {label} -> {path.name}")
 
 
@@ -258,7 +259,8 @@ def patch_sheng_device(device: Path, partition: str, capacity_bytes: int, data_g
         )
     else:
         new_text = new_text.rstrip() + "\n" + block
-    bt.write_text(new_text, encoding="utf-8", newline="\n")
+    with bt.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(new_text)
     print(f"[ok]   board.toml -> target_partition={partition}, capacity_bytes={capacity_bytes}, data_gib={data_gib}")
 
 

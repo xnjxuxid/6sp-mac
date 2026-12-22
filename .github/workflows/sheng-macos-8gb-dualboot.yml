@@ -21,8 +21,16 @@ on:
         type: choice
         options: ["16k", "4k"]
         default: "16k"
+      enable_focus_pen:
+        description: "启用 1 代小米焦点触控笔（M80p）内核驱动 + Xiaomi Pen.app"
+        type: boolean
+        default: true
+      boot_only:
+        description: "仅构建 boot-8gb.img（已刷过 unixnu-root.img 时勾选，只下载 ~70MB 刷 boot_b，保留 Data 卷）"
+        type: boolean
+        default: true
       init_data:
-        description: "首次安装请勾选 true（无缓存时生成新 Data 种子）"
+        description: "无缓存时生成新 Data 种子（已有缓存会自动复用原种子）"
         type: boolean
         default: true
       runner:
@@ -95,21 +103,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU-sheng
-          ref: 358df514adf25918951b6391954964776d215315
+          ref: 2b4662bca3615c412d73f565cc78d0d57639986e
           path: device
           submodules: recursive
 
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: 733ec93c4b6e41e9b08eef71c7062a9f4758418f
+          ref: 484b8a6c688ff05271750ee98a81ebfb4a422453
           path: UniXNU
           submodules: recursive
 
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
-          ref: 24d15979cf470f90b312c2c5db42f41a80638e0b
+          ref: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
           path: NativeMetal
 
       - uses: actions/checkout@v4
@@ -128,6 +136,25 @@ jobs:
             --partition "${{ inputs.partition_name }}" \
             --capacity-bytes "${{ steps.cfg.outputs.capacity_bytes }}" \
             --data-gib "${{ inputs.data_gib }}"
+
+      - name: Restore & apply 1st-gen Xiaomi Focus Pen (M80p) patch
+        if: ${{ inputs.enable_focus_pen }}
+        run: |
+          git -C device fetch --depth=1 origin 6631a6b9ad063570ea3c3b8713d7563d2e016755
+          git -C device checkout 6631a6b9ad063570ea3c3b8713d7563d2e016755 -- \
+            package/ShengPenPower.h \
+            package/TouchPen.h \
+            package/TouchPenStroke.h \
+            scripts/build-focus-pen.py \
+            scripts/focus-pen.c \
+            scripts/pen
+          git -C device/drivers/ShengHidInput fetch --depth=1 origin 07f2c525005a2eba0b610e3b687070d6c901bea3
+          git -C device/drivers/ShengHidInput checkout --detach 07f2c525005a2eba0b610e3b687070d6c901bea3
+          python3 repo/apply-focus-pen-patch.py \
+            --core UniXNU \
+            --device device \
+            --hid device/drivers/ShengHidInput \
+            --novatek device/drivers/ShengNovatekTouch
 
       - name: Select Xcode
         run: |
@@ -214,11 +241,13 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
-      - name: Verify independent partition macro & build unixnu-root.img
+      - name: Verify independent partition macro & optionally build unixnu-root.img
         working-directory: UniXNU
         env:
           TARGET_PART: ${{ inputs.partition_name }}
           WORK_DIR: ${{ steps.cfg.outputs.work_dir }}
+          BOOT_ONLY: ${{ inputs.boot_only }}
+          ENABLE_PEN: ${{ inputs.enable_focus_pen }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -229,6 +258,11 @@ jobs:
           expected = f'-DUNIXNU_SHENG_ROOT_PARTITION="{os.environ["TARGET_PART"]}"'
           if expected not in cmd:
               raise SystemExit(f"安全拦截：NativeUfs 未包含 {expected}，拒绝打包以防误写 Android userdata！")
+          if os.environ.get('ENABLE_PEN') == 'true':
+              pen_manifest = target / 'runtime/focus-pen-service.json'
+              if not pen_manifest.is_file():
+                  raise SystemExit("Focus Pen 构建异常：缺少 runtime/focus-pen-service.json！")
+              print(f"Focus Pen runtime manifest verified: {pen_manifest}")
           boot8 = target / 'boot/boot-8gb.img'
           size = boot8.stat().st_size
           print(f"boot-8gb.img size = {size} bytes ({size/1024/1024:.2f} MiB)")
@@ -237,13 +271,17 @@ jobs:
           PY
 
           REL_WORK="${WORK_DIR#UniXNU/}"
-          objects=()
-          for window in OS SystemOS App; do
-            h="$REL_WORK/tree/build/verified-root-$window/hashes.bin"
-            test -f "$h" || { echo "Missing vroot hash table: $h" >&2; exit 1; }
-            objects+=(--object "$window.vroot=$h")
-          done
-          ./unixnu build userdata -D ../device --os macos-27 "${objects[@]}"
+          if [ "$BOOT_ONLY" != "true" ]; then
+            objects=()
+            for window in OS SystemOS App; do
+              h="$REL_WORK/tree/build/verified-root-$window/hashes.bin"
+              test -f "$h" || { echo "Missing vroot hash table: $h" >&2; exit 1; }
+              objects+=(--object "$window.vroot=$h")
+            done
+            ./unixnu build userdata -D ../device --os macos-27 "${objects[@]}"
+          else
+            echo "boot_only=true: skipping unixnu-root.img rebuild (reuse existing unixnu partition)"
+          fi
           # Free IPSW/XNU build caches before zstd+age compression to avoid runner disk exhaustion
           rm -rf .cache "$REL_WORK/tree/.cache" "$REL_WORK/tree/build/xnu"
           df -h .
@@ -259,29 +297,46 @@ jobs:
       - name: Encrypt and split artifacts
         env:
           WORK_DIR: ${{ steps.cfg.outputs.work_dir }}
+          BOOT_ONLY: ${{ inputs.boot_only }}
         run: |
           set -o pipefail
           mkdir -p artifacts
           for f in "$WORK_DIR/boot/boot-8gb.img" \
                    "$WORK_DIR/package.manifest.json" \
-                   "$WORK_DIR/runtime/data.dbr" \
-                   "$WORK_DIR/userdata/unixnu-root.json"; do
-            age -r "$ARTIFACT_RECIPIENT" -o "artifacts/${f##*/}.age" "$f"
+                   "$WORK_DIR/runtime/data.dbr"; do
+            [ -f "$f" ] && age -r "$ARTIFACT_RECIPIENT" -o "artifacts/${f##*/}.age" "$f"
           done
-          zstd -T0 -3 -c "$WORK_DIR/userdata/unixnu-root.img" \
-            | age -r "$ARTIFACT_RECIPIENT" \
-            | split -b 1024m -a 3 - artifacts/unixnu-root.img.zst.age.part-
+          if [ "$BOOT_ONLY" != "true" ]; then
+            age -r "$ARTIFACT_RECIPIENT" -o "artifacts/unixnu-root.json.age" "$WORK_DIR/userdata/unixnu-root.json"
+            zstd -T0 -3 -c "$WORK_DIR/userdata/unixnu-root.img" \
+              | age -r "$ARTIFACT_RECIPIENT" \
+              | split -b 1024m -a 3 - artifacts/unixnu-root.img.zst.age.part-
+          fi
           cd artifacts
-          shasum -a 256 *.age *.age.part-* > SHA256SUMS
+          shasum -a 256 *.age $(ls *.age.part-* 2>/dev/null || true) > SHA256SUMS
 
       - name: Publish to Draft Release
         env:
           GH_TOKEN: ${{ github.token }}
+          BOOT_ONLY: ${{ inputs.boot_only }}
+          ENABLE_PEN: ${{ inputs.enable_focus_pen }}
         run: |
-          tag="sheng-macos-8g-${{ inputs.partition_name }}-${{ inputs.partition_gib }}g-${GITHUB_RUN_ID}"
+          pen_tag=""
+          pen_note="未启用"
+          if [ "$ENABLE_PEN" = "true" ]; then
+            pen_tag="-pen"
+            pen_note="1代焦点触控笔 (M80p) + Xiaomi Pen.app"
+          fi
+          mode_tag="full"
+          mode_note="完整构建 (boot-8gb.img + unixnu-root.img)"
+          if [ "$BOOT_ONLY" = "true" ]; then
+            mode_tag="bootonly"
+            mode_note="仅内核/驱动升级 (仅刷 boot-8gb.img 到 boot_b，保留 Data 卷)"
+          fi
+          tag="sheng-macos-8g-${{ inputs.partition_name }}-${mode_tag}${pen_tag}-${GITHUB_RUN_ID}"
           gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
-            --title "sheng macOS 27.3 8GB (${{ inputs.partition_name }} ${{ inputs.partition_gib }}GiB, run #${GITHUB_RUN_NUMBER})" \
-            --notes "目标分区: \`${{ inputs.partition_name }}\` (${{ inputs.partition_gib }} GiB), Data 卷: ${{ inputs.data_gib }} GiB, RAM: 8GB (boot-8gb.img). 绝不触碰 Android userdata。" \
-            artifacts/*.age artifacts/*.age.part-* artifacts/SHA256SUMS
+            --title "sheng macOS 27.3 8GB (${mode_tag}${pen_tag}, run #${GITHUB_RUN_NUMBER})" \
+            --notes "模式: ${mode_note} | 手写笔: ${pen_note} | 目标分区: \`${{ inputs.partition_name }}\` (${{ inputs.partition_gib }} GiB), Data 卷: ${{ inputs.data_gib }} GiB, RAM: 8GB. 绝不触碰 Android userdata。" \
+            artifacts/*.age $(ls artifacts/*.age.part-* 2>/dev/null || true) artifacts/SHA256SUMS
